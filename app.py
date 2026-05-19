@@ -11,6 +11,17 @@ import pandas as pd
 import streamlit as st
 import matplotlib.pyplot as plt
 
+# Reportes Word (.docx) para que director/docente no descarguen Markdown como "código".
+try:
+    from docx import Document
+    from docx.shared import Pt
+    DOCX_DISPONIBLE = True
+except Exception as e:
+    Document = None
+    Pt = None
+    DOCX_DISPONIBLE = False
+    DOCX_IMPORT_ERROR = e
+
 # Dependencias opcionales: la app no debe caerse si no están disponibles.
 try:
     from ftfy import fix_text
@@ -20,10 +31,10 @@ except Exception:
 
 try:
     from pysentimiento import create_analyzer
-    PYSENTIMIENTO_IMPORT_ERROR = None
-except Exception as e:
+    PYSENTIMIENTO_INSTALADO = True
+except Exception:
     create_analyzer = None
-    PYSENTIMIENTO_IMPORT_ERROR = e
+    PYSENTIMIENTO_INSTALADO = False
 
 try:
     import google.generativeai as genai
@@ -63,13 +74,6 @@ st.caption(
     "Herramienta de soporte académico: análisis Likert, NLP con TF-IDF, modelos supervisados, "
     "benchmark con RoBERTuito, umbral académico y revisión experta."
 )
-
-# RoBERTuito es obligatorio en esta versión.
-# Si no carga, la app se detiene para mostrar el error real.
-if PYSENTIMIENTO_IMPORT_ERROR is not None:
-    st.error("RoBERTuito es obligatorio, pero pysentimiento no se pudo importar.")
-    st.exception(PYSENTIMIENTO_IMPORT_ERROR)
-    st.stop()
 
 COMENTARIOS_INVALIDOS = {
     "ninguno", "ninguna", "ningun comentario", "ningún comentario",
@@ -166,7 +170,7 @@ def cargar_modelos_propios():
         "Regresión Logística": "modelo_regresion_logistica.pkl",
         "Random Forest": "modelo_random_forest.pkl",
         "SVM lineal calibrado": "modelo_svm_lineal_calibrado.pkl",
-        "Modelo percepción docente": "modelo_percepcion_docente_svm_etiqueta_manual.pkl",
+        "SVM lineal calibrado": "modelo_percepcion_docente_svm_etiqueta_manual.pkl",
     }
 
     for nombre, ruta in archivos_individuales.items():
@@ -181,7 +185,8 @@ def cargar_modelos_propios():
 
 @st.cache_resource
 def cargar_robertuito():
-    # RoBERTuito es obligatorio. Si falla, el error se muestra en pantalla.
+    if not PYSENTIMIENTO_INSTALADO:
+        return None
     return create_analyzer(task="sentiment", lang="es")
 
 
@@ -230,61 +235,18 @@ def es_valido(texto):
     return True
 
 
-def limpiar_nombre_columna(col):
-    col = str(col).strip()
-    col = re.sub(r",+$", "", col)
-    col = re.sub(r"\s+", " ", col)
-    return col.strip()
-
-
-def limpiar_columnas_dataframe(df):
-    df = df.copy()
-    df.columns = [limpiar_nombre_columna(c) for c in df.columns]
-    columnas_validas = [
-        c for c in df.columns
-        if c.lower() not in ["", "unnamed: 0", "nan", "none"]
-    ]
-    df = df[columnas_validas]
-    df = df.dropna(axis=1, how="all")
-    return df
-
-
 def leer_archivo_robusto(archivo):
     nombre = archivo.name.lower()
     if nombre.endswith((".xlsx", ".xls")):
-        return limpiar_columnas_dataframe(pd.read_excel(archivo))
-
-    encodings = ["latin-1", "cp1252", "utf-8-sig", "utf-8"]
-    separadores = [";", ",", "\t", "|", None]
-    candidatos = []
-    errores = []
-
-    columnas_esperadas = {"Q Type", "Answer", "Answer Match", "# Responses"}
-
-    for enc in encodings:
-        for sep in separadores:
-            try:
-                archivo.seek(0)
-                df_tmp = pd.read_csv(
-                    archivo,
-                    encoding=enc,
-                    sep=sep,
-                    engine="python",
-                    dtype=str,
-                    on_bad_lines="skip"
-                )
-                df_tmp = limpiar_columnas_dataframe(df_tmp)
-                coincidencias = len(columnas_esperadas.intersection(set(df_tmp.columns)))
-                score = coincidencias * 10 + df_tmp.shape[1]
-                candidatos.append((score, df_tmp))
-            except Exception as e:
-                errores.append((enc, sep, str(e)[:100]))
-
-    if not candidatos:
-        raise ValueError(f"No se pudo leer el archivo CSV. Errores: {errores[:5]}")
-
-    candidatos = sorted(candidatos, key=lambda x: x[0], reverse=True)
-    return candidatos[0][1]
+        return pd.read_excel(archivo)
+    for enc in ["utf-8", "utf-8-sig", "latin-1", "cp1252"]:
+        try:
+            archivo.seek(0)
+            return pd.read_csv(archivo, encoding=enc, sep=None, engine="python")
+        except Exception:
+            continue
+    archivo.seek(0)
+    return pd.read_csv(archivo)
 
 
 def detectar_temas(texto):
@@ -341,10 +303,14 @@ def obtener_prediccion_y_confianza(modelo, textos):
 
 
 def analizar_sentimiento_robertuito(analyzer, texto):
-    # RoBERTuito es obligatorio. No se devuelve "No disponible" silenciosamente.
-    pred = analyzer.predict(texto)
-    mapa = {"POS": "Positivo", "NEU": "Neutro", "NEG": "Negativo"}
-    return mapa.get(pred.output, "Neutro"), float(pred.probas[pred.output])
+    if analyzer is None:
+        return "No disponible", np.nan
+    try:
+        pred = analyzer.predict(texto)
+        mapa = {"POS": "Positivo", "NEU": "Neutro", "NEG": "Negativo"}
+        return mapa.get(pred.output, "Neutro"), float(pred.probas[pred.output])
+    except Exception:
+        return "No disponible", np.nan
 
 
 def resumen_temas(df):
@@ -430,6 +396,89 @@ def construir_decision_final(row, umbral):
 
 def texto_bool(valor):
     return "Sí" if bool(valor) else "No"
+
+
+def limpiar_markdown_basico(texto):
+    """Quita marcas simples de Markdown para que el Word se vea como informe final."""
+    texto = str(texto)
+    texto = texto.replace("**", "")
+    texto = texto.replace("__", "")
+    texto = texto.replace("`", "")
+    return texto.strip()
+
+
+def es_fila_tabla_markdown(linea):
+    linea = linea.strip()
+    return linea.startswith("|") and linea.endswith("|") and linea.count("|") >= 2
+
+
+def es_separador_tabla_markdown(linea):
+    limpia = linea.replace("|", "").replace(":", "").replace("-", "").strip()
+    return limpia == ""
+
+
+def generar_docx_bytes(texto_reporte, titulo_documento):
+    """
+    Convierte el texto del reporte en un documento Word real (.docx).
+    Transforma títulos, viñetas y tablas Markdown simples a formato Word.
+    """
+    if not DOCX_DISPONIBLE:
+        raise RuntimeError("python-docx no está instalado. Agrega python-docx en requirements.txt")
+
+    doc = Document()
+    doc.add_heading(titulo_documento, level=1)
+
+    lineas = texto_reporte.split("\n")
+    i = 0
+    while i < len(lineas):
+        linea = lineas[i].strip()
+
+        if not linea:
+            i += 1
+            continue
+
+        if es_fila_tabla_markdown(linea):
+            filas_tabla = []
+            while i < len(lineas) and es_fila_tabla_markdown(lineas[i].strip()):
+                actual = lineas[i].strip()
+                if not es_separador_tabla_markdown(actual):
+                    celdas = [limpiar_markdown_basico(c) for c in actual.strip("|").split("|")]
+                    filas_tabla.append(celdas)
+                i += 1
+
+            if filas_tabla:
+                n_cols = max(len(fila) for fila in filas_tabla)
+                tabla = doc.add_table(rows=1, cols=n_cols)
+                tabla.style = "Table Grid"
+                for j, celda in enumerate(filas_tabla[0]):
+                    tabla.rows[0].cells[j].text = celda
+                for fila in filas_tabla[1:]:
+                    row_cells = tabla.add_row().cells
+                    for j, celda in enumerate(fila):
+                        row_cells[j].text = celda
+            continue
+
+        if linea.startswith("### "):
+            doc.add_heading(limpiar_markdown_basico(linea.replace("### ", "", 1)), level=3)
+        elif linea.startswith("## "):
+            doc.add_heading(limpiar_markdown_basico(linea.replace("## ", "", 1)), level=2)
+        elif linea.startswith("# "):
+            doc.add_heading(limpiar_markdown_basico(linea.replace("# ", "", 1)), level=1)
+        elif linea.startswith("- "):
+            doc.add_paragraph(limpiar_markdown_basico(linea.replace("- ", "", 1)), style="List Bullet")
+        else:
+            doc.add_paragraph(limpiar_markdown_basico(linea))
+
+        i += 1
+
+    for paragraph in doc.paragraphs:
+        for run in paragraph.runs:
+            run.font.size = Pt(10.5)
+
+    buffer = io.BytesIO()
+    doc.save(buffer)
+    buffer.seek(0)
+    return buffer.getvalue()
 
 
 def generar_reporte_director(nota_texto, resumen, df_temas, df_alerta, interpretacion, ruta_1, ruta_2):
@@ -550,13 +599,7 @@ if not modelos:
 
 modelo_principal_nombre = ganador_bundle if ganador_bundle in modelos else elegir_modelo_ganador(modelos, metricas_modelos)
 modelo_principal = modelos[modelo_principal_nombre]
-
-try:
-    analyzer = cargar_robertuito()
-except Exception as e:
-    st.error("RoBERTuito es obligatorio, pero no pudo cargarse correctamente.")
-    st.exception(e)
-    st.stop()
+analyzer = cargar_robertuito()
 
 GEMINI_API_KEY = None
 try:
@@ -589,7 +632,7 @@ for nombre in modelos.keys():
     st.sidebar.write(f"- {nombre}")
 st.sidebar.write(f"**Modelo principal/global:** {modelo_principal_nombre}")
 st.sidebar.write("**Representación NLP:** TF-IDF con n-grams 1, 2 y 3 si así fue entrenado en el notebook.")
-st.sidebar.write("**RoBERTuito:** disponible y obligatorio")
+st.sidebar.write("**RoBERTuito:** disponible" if analyzer is not None else "**RoBERTuito:** no disponible")
 st.sidebar.write("**Gemini:** configurado" if GEMINI_API_KEY and GEMINI_INSTALADO else "**Gemini:** no configurado")
 
 if archivo is None:
@@ -676,19 +719,17 @@ df_re["confianza_modelo_principal"] = df_re[f"confianza_{slug_principal}"]
 df_re["umbral_academico"] = umbral_confianza
 df_re["confianza_suficiente"] = df_re["confianza_modelo_principal"] >= umbral_confianza
 
-# RoBERTuito como benchmark externo obligatorio.
-textos_robertuito = df_re["comentario_limpio"].head(int(limite_comentarios_robertuito))
-try:
+# RoBERTuito como benchmark externo.
+if analyzer is not None:
+    textos_robertuito = df_re["comentario_limpio"].head(int(limite_comentarios_robertuito))
     resultados_robertuito = textos_robertuito.apply(lambda x: analizar_sentimiento_robertuito(analyzer, x))
-except Exception as e:
-    st.error("RoBERTuito cargó, pero falló al clasificar comentarios.")
-    st.exception(e)
-    st.stop()
-
-df_re["clasificacion_robertuito"] = "No procesado"
-df_re["confianza_robertuito"] = np.nan
-df_re.loc[textos_robertuito.index, "clasificacion_robertuito"] = [r[0] for r in resultados_robertuito]
-df_re.loc[textos_robertuito.index, "confianza_robertuito"] = [r[1] for r in resultados_robertuito]
+    df_re["clasificacion_robertuito"] = "No procesado"
+    df_re["confianza_robertuito"] = np.nan
+    df_re.loc[textos_robertuito.index, "clasificacion_robertuito"] = [r[0] for r in resultados_robertuito]
+    df_re.loc[textos_robertuito.index, "confianza_robertuito"] = [r[1] for r in resultados_robertuito]
+else:
+    df_re["clasificacion_robertuito"] = "No disponible"
+    df_re["confianza_robertuito"] = np.nan
 
 df_re["concordancia_modelos"] = np.where(
     df_re["clasificacion_robertuito"].isin(["No disponible", "No procesado"]),
@@ -1045,20 +1086,42 @@ reporte_director = generar_reporte_director(nota_texto, resumen_para_reportes, d
 reporte_docente = generar_reporte_docente(nota_texto, resumen_para_reportes, df_temas, recomendaciones_basicas)
 
 col_d1, col_d2, col_d3 = st.columns(3)
-with col_d1:
-    st.download_button(
-        "Descargar reporte para director",
-        data=reporte_director.encode("utf-8"),
-        file_name="reporte_director_desempeno_docente.md",
-        mime="text/markdown"
-    )
-with col_d2:
-    st.download_button(
-        "Descargar reporte para docente",
-        data=reporte_docente.encode("utf-8"),
-        file_name="reporte_docente_mejora_academica.md",
-        mime="text/markdown"
-    )
+
+if DOCX_DISPONIBLE:
+    reporte_director_docx = generar_docx_bytes(reporte_director, "Reporte para Director / Jefe de Área")
+    reporte_docente_docx = generar_docx_bytes(reporte_docente, "Reporte para Docente")
+
+    with col_d1:
+        st.download_button(
+            "Descargar reporte para director (Word)",
+            data=reporte_director_docx,
+            file_name="reporte_director_desempeno_docente.docx",
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        )
+    with col_d2:
+        st.download_button(
+            "Descargar reporte para docente (Word)",
+            data=reporte_docente_docx,
+            file_name="reporte_docente_mejora_academica.docx",
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        )
+else:
+    st.warning("Para descargar reportes en Word agrega `python-docx` en requirements.txt.")
+    with col_d1:
+        st.download_button(
+            "Descargar reporte para director (texto)",
+            data=reporte_director.encode("utf-8"),
+            file_name="reporte_director_desempeno_docente.txt",
+            mime="text/plain"
+        )
+    with col_d2:
+        st.download_button(
+            "Descargar reporte para docente (texto)",
+            data=reporte_docente.encode("utf-8"),
+            file_name="reporte_docente_mejora_academica.txt",
+            mime="text/plain"
+        )
+
 with col_d3:
     st.download_button(
         "Descargar base completa CSV",
